@@ -1,29 +1,27 @@
-const { v4: uuid } = require('uuid');
-const { users, expenses } = require('../store');
-const OpenAI     = require('openai');
+const mongoose = require('mongoose');
+const Expense = require('../models/Expense');
+const User = require('../models/User');
+const OpenAI = require('openai');
 const nodemailer = require('nodemailer');
-const { jsPDF }  = require('jspdf');
+const { jsPDF } = require('jspdf');
 require('jspdf-autotable');
 
 // POST /api/expenses
-const createExpense = (req, res) => {
+const createExpense = async (req, res) => {
   try {
     const { amount, category, description, date } = req.body;
-    if (!amount || !category)
+    if (!amount || !category) {
       return res.status(400).json({ success: false, message: 'Amount and category required' });
+    }
 
-    const expense = {
-      id:          uuid(),
-      _id:         uuid(), // frontend uses _id
-      userId:      req.user.id,
-      amount:      Number(amount),
-      category,
-      description: description || '',
-      date:        date ? new Date(date) : new Date(),
-      createdAt:   new Date(),
-    };
-    expense._id = expense.id; // keep consistent
-    expenses.push(expense);
+    const expense = await Expense.create({
+      userId: req.user.id,
+      amount: Number(amount),
+      category: category.trim(),
+      description: description ? description.trim() : '',
+      date: date ? new Date(date) : new Date(),
+    });
+
     return res.status(201).json({ success: true, data: expense });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -31,36 +29,43 @@ const createExpense = (req, res) => {
 };
 
 // DELETE /api/expenses/:id
-const deleteExpense = (req, res) => {
+const deleteExpense = async (req, res) => {
   try {
-    const idx = expenses.findIndex(e => e.id === req.params.id && e.userId === req.user.id);
-    if (idx === -1)
-      return res.status(404).json({ success: false, message: 'Expense not found' });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid expense ID' });
+    }
 
-    expenses.splice(idx, 1);
+    const deleted = await Expense.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user.id,
+    });
+
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'Expense not found' });
+    }
+
     return res.status(200).json({ success: true, message: 'Deleted' });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// GET /api/expenses  — supports ?category=Food&from=2024-01-01&to=2024-01-31
-const getExpenses = (req, res) => {
+// GET /api/expenses — supports ?category=Food&from=2024-01-01&to=2024-01-31
+const getExpenses = async (req, res) => {
   try {
-    let result = expenses.filter(e => e.userId === req.user.id);
+    const filter = { userId: req.user.id };
 
-    if (req.query.category)
-      result = result.filter(e => e.category === req.query.category);
+    if (req.query.category) {
+      filter.category = req.query.category;
+    }
 
-    if (req.query.from)
-      result = result.filter(e => new Date(e.date) >= new Date(req.query.from));
+    if (req.query.from || req.query.to) {
+      filter.date = {};
+      if (req.query.from) filter.date.$gte = new Date(req.query.from);
+      if (req.query.to) filter.date.$lte = new Date(req.query.to);
+    }
 
-    if (req.query.to)
-      result = result.filter(e => new Date(e.date) <= new Date(req.query.to));
-
-    // Sort newest first
-    result.sort((a, b) => new Date(b.date) - new Date(a.date));
-
+    const result = await Expense.find(filter).sort({ date: -1 });
     return res.status(200).json({ success: true, data: result });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -68,18 +73,22 @@ const getExpenses = (req, res) => {
 };
 
 // GET /api/expenses/summary
-const getSummary = (req, res) => {
+const getSummary = async (req, res) => {
   try {
-    const userExpenses = expenses.filter(e => e.userId === req.user.id);
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
 
-    const grouped = {};
-    userExpenses.forEach(e => {
-      if (!grouped[e.category]) grouped[e.category] = { _id: e.category, total: 0, count: 0 };
-      grouped[e.category].total += e.amount;
-      grouped[e.category].count += 1;
-    });
+    const summary = await Expense.aggregate([
+      { $match: { userId: userObjectId } },
+      {
+        $group: {
+          _id: '$category',
+          total: { $sum: '$amount' },
+          count: { $sum: 1 },
+        },
+      },
+      { $sort: { total: -1 } },
+    ]);
 
-    const summary = Object.values(grouped).sort((a, b) => b.total - a.total);
     return res.status(200).json({ success: true, data: summary });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -87,13 +96,21 @@ const getSummary = (req, res) => {
 };
 
 // PUT /api/expenses/budgets
-const updateBudgets = (req, res) => {
+const updateBudgets = async (req, res) => {
   try {
-    const user = users.find(u => u.id === req.user.id);
-    if (!user)
+    const user = await User.findById(req.user.id);
+    if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
 
-    user.budgets = { ...user.budgets, ...req.body.budgets };
+    const incomingBudgets = req.body.budgets || {};
+    Object.keys(incomingBudgets).forEach((key) => {
+      if (Object.prototype.hasOwnProperty.call(user.budgets, key) || user.budgets[key] !== undefined) {
+        user.budgets[key] = Number(incomingBudgets[key]) || 0;
+      }
+    });
+
+    await user.save();
     return res.status(200).json({ success: true, budgets: user.budgets });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -103,28 +120,35 @@ const updateBudgets = (req, res) => {
 // POST /api/expenses/insights
 const getInsights = async (req, res) => {
   try {
-    const userExpenses = expenses
-      .filter(e => e.userId === req.user.id)
-      .sort((a, b) => new Date(b.date) - new Date(a.date))
-      .slice(0, 50);
+    const userExpenses = await Expense.find({ userId: req.user.id })
+      .sort({ date: -1 })
+      .limit(50);
 
-    if (userExpenses.length === 0)
+    if (userExpenses.length === 0) {
       return res.status(200).json({ success: true, insights: 'Add some expenses first to get insights.' });
+    }
 
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const response = await openai.chat.completions.create({
       model: 'gpt-4o-mini',
-      messages: [{
-        role: 'user',
-        content: `Here are my recent expenses: ${JSON.stringify(userExpenses.map(e => ({
-          amount: e.amount, category: e.category, description: e.description, date: e.date,
-        })))}.
+      messages: [
+        {
+          role: 'user',
+          content: `Here are my recent expenses: ${JSON.stringify(
+            userExpenses.map((e) => ({
+              amount: e.amount,
+              category: e.category,
+              description: e.description,
+              date: e.date,
+            }))
+          )}.
 Analyze my spending habits and give me:
 1. Three specific insights about where my money is going
 2. Two actionable tips to reduce spending
 3. One category I should watch out for this month
 Keep it concise and friendly.`,
-      }],
+        },
+      ],
       max_tokens: 400,
     });
 
@@ -138,13 +162,11 @@ Keep it concise and friendly.`,
 const sendReport = async (req, res) => {
   try {
     const { recipient } = req.body;
-    if (!recipient)
+    if (!recipient) {
       return res.status(400).json({ success: false, message: 'Recipient email required' });
+    }
 
-    const userExpenses = expenses
-      .filter(e => e.userId === req.user.id)
-      .sort((a, b) => new Date(b.date) - new Date(a.date));
-
+    const userExpenses = await Expense.find({ userId: req.user.id }).sort({ date: -1 });
     const total = userExpenses.reduce((sum, e) => sum + e.amount, 0);
 
     const doc = new jsPDF();
@@ -188,4 +210,12 @@ const sendReport = async (req, res) => {
   }
 };
 
-module.exports = { createExpense, deleteExpense, getExpenses, getSummary, updateBudgets, getInsights, sendReport };
+module.exports = {
+  createExpense,
+  deleteExpense,
+  getExpenses,
+  getSummary,
+  updateBudgets,
+  getInsights,
+  sendReport,
+};
