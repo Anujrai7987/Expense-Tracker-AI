@@ -201,3 +201,6 @@ Made with ❤️ by [achalcipher](https://github.com/achalcipher)
 
 
 </div>
+
+## Live Demo
+- **Live:** https://expense-tracker-ai-three-sigma.vercel.app/dashboard
